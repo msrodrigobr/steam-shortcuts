@@ -5,6 +5,17 @@ from pathlib import Path
 
 from steam_shortcuts import api
 from steam_shortcuts.cli import main
+from steam_shortcuts.models import (
+    ArtworkInstallResult,
+    ExecutableMetadata,
+    ExecutableTitleCandidate,
+    GameEnrichmentResult,
+    ProtonDbReport,
+    SteamGridDbArtwork,
+    SteamGridDbGame,
+    SteamProfile,
+    SteamStoreGame,
+)
 from steam_shortcuts.vdf_store import load_shortcuts, serialize_shortcuts
 
 
@@ -289,3 +300,327 @@ def test_cli_archive_add_extracts_and_reports_the_verified_shortcut(
     assert payload["backup_path"].startswith(str(shortcuts_path) + ".bak.")
     assert payload["executable"] == str(destination / "Game.exe")
     assert (destination / "Game.exe").is_file()
+
+
+def test_cli_metadata_emits_local_executable_title_candidates(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    executable = tmp_path / "Decktamer.exe"
+    executable.touch()
+    metadata = ExecutableMetadata(
+        executable=executable,
+        product_name="Decktamer",
+        file_description="Decktamer",
+        original_filename="Decktamer.exe",
+        company_name="Horizon Edge",
+        internal_name="Decktamer",
+        product_version="1.0.0",
+        title_candidates=(
+            ExecutableTitleCandidate(value="Decktamer", source="product_name"),
+        ),
+    )
+    monkeypatch.setattr("steam_shortcuts.cli.read_executable_metadata", lambda _: metadata)
+
+    assert main(["metadata", "--exe", str(executable), "--json"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "company_name": "Horizon Edge",
+        "executable": str(executable),
+        "file_description": "Decktamer",
+        "internal_name": "Decktamer",
+        "original_filename": "Decktamer.exe",
+        "product_name": "Decktamer",
+        "product_version": "1.0.0",
+        "title_candidates": [{"source": "product_name", "value": "Decktamer"}],
+    }
+
+
+def test_cli_lookup_searches_steamgriddb_using_the_best_local_title(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    executable = tmp_path / "Decktamer.exe"
+    executable.touch()
+    metadata = ExecutableMetadata(
+        executable=executable,
+        product_name="Decktamer",
+        file_description=None,
+        original_filename="Decktamer.exe",
+        company_name=None,
+        internal_name=None,
+        product_version=None,
+        title_candidates=(
+            ExecutableTitleCandidate(value="Decktamer", source="product_name"),
+        ),
+    )
+    monkeypatch.setattr("steam_shortcuts.cli.read_executable_metadata", lambda _: metadata)
+    monkeypatch.setattr(
+        "steam_shortcuts.cli.search_steamgriddb_games",
+        lambda query: (SteamGridDbGame(id=42, name=query, types=("steam",), verified=True),),
+    )
+
+    assert main(["lookup", "--exe", str(executable), "--json"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["query"] == "Decktamer"
+    assert payload["games"] == [
+        {"id": 42, "name": "Decktamer", "types": ["steam"], "verified": True},
+    ]
+
+
+def test_cli_artwork_dry_run_reports_exact_paths_without_writing(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    grid_dir = tmp_path / "grid"
+    preview = api.ArtworkPreview(
+        steam_root=tmp_path / "Steam",
+        profile=SteamProfile(profile_id="123", shortcuts_path=tmp_path / "shortcuts.vdf"),
+        artwork=SteamGridDbArtwork(
+            game_id=42,
+            portrait_url="https://cdn.example/portrait.jpg",
+            hero_url="https://cdn.example/hero.jpg",
+            logo_url="https://cdn.example/logo.png",
+        ),
+        grid_dir=grid_dir,
+        portrait_path=grid_dir / "42p.jpg",
+        hero_path=grid_dir / "42_hero.jpg",
+        logo_path=grid_dir / "42_logo.png",
+        conflicting_paths=(),
+    )
+    monkeypatch.setattr(api, "preview_steamgriddb_artwork", lambda **_: preview)
+
+    assert (
+        main(
+            [
+                "artwork",
+                "--steamgriddb-id",
+                "42",
+                "--shortcut-id",
+                "42",
+                "--dry-run",
+                "--json",
+            ]
+        )
+        == 0
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True
+    assert payload["artwork"]["game_id"] == 42
+    assert payload["paths"] == {
+        "hero": str(grid_dir / "42_hero.jpg"),
+        "logo": str(grid_dir / "42_logo.png"),
+        "portrait": str(grid_dir / "42p.jpg"),
+    }
+
+
+def test_cli_artwork_installs_only_after_dry_run_is_omitted(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    grid_dir = tmp_path / "grid"
+    result = ArtworkInstallResult(
+        shortcut_id=42,
+        artwork_id=42,
+        grid_dir=grid_dir,
+        portrait_path=None,
+        hero_path=grid_dir / "42_hero.jpg",
+        logo_path=grid_dir / "42_logo.png",
+        backup_paths=(),
+        conflicting_paths=(grid_dir / "42p.png",),
+    )
+    monkeypatch.setattr(api, "install_steamgriddb_artwork", lambda **_: result)
+
+    assert (
+        main(
+            [
+                "artwork",
+                "--steamgriddb-id",
+                "42",
+                "--shortcut-id",
+                "42",
+                "--json",
+            ]
+        )
+        == 1
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is False
+    assert payload["artwork_id"] == 42
+    assert payload["paths"]["portrait"] is None
+    assert payload["conflicting_paths"] == [str(grid_dir / "42p.png")]
+    assert payload["backup_paths"] == []
+
+
+def test_cli_does_not_claim_success_when_no_artwork_slot_was_installed(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    result = ArtworkInstallResult(
+        shortcut_id=42,
+        artwork_id=42,
+        grid_dir=tmp_path / "grid",
+        portrait_path=None,
+        hero_path=None,
+        logo_path=None,
+        backup_paths=(),
+        failed_paths=(
+            tmp_path / "grid" / "42p.jpg",
+            tmp_path / "grid" / "42_hero.jpg",
+            tmp_path / "grid" / "42_logo.png",
+        ),
+        warning="All image downloads failed.",
+    )
+    monkeypatch.setattr(api, "install_steamgriddb_artwork", lambda **_: result)
+
+    assert main(["artwork", "--steamgriddb-id", "42", "--shortcut-id", "42"]) == 2
+
+    output = capsys.readouterr().out
+    assert "No artwork installed" in output
+    assert "Artwork installed:" not in output
+
+
+def test_cli_store_search_uses_the_best_local_title_candidate(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    executable = tmp_path / "Decktamer.exe"
+    executable.touch()
+    metadata = ExecutableMetadata(
+        executable=executable,
+        product_name="Decktamer",
+        file_description=None,
+        original_filename="Decktamer.exe",
+        company_name=None,
+        internal_name=None,
+        product_version=None,
+        title_candidates=(
+            ExecutableTitleCandidate(value="Decktamer", source="product_name"),
+        ),
+    )
+    monkeypatch.setattr("steam_shortcuts.cli.read_executable_metadata", lambda _: metadata)
+    monkeypatch.setattr(
+        "steam_shortcuts.cli.search_steam_store_games",
+        lambda query: (SteamStoreGame(app_id=123, name=query, kind="game"),),
+    )
+
+    assert main(["store-search", "--exe", str(executable), "--json"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["query"] == "Decktamer"
+    assert payload["games"] == [{"app_id": 123, "kind": "game", "name": "Decktamer"}]
+
+
+def test_cli_proton_report_returns_evidence_without_applying_any_tool(
+    capsys, monkeypatch
+) -> None:
+    report = ProtonDbReport(
+        app_id=730,
+        tier="gold",
+        best_reported_tier="platinum",
+        trending_tier="platinum",
+        confidence="strong",
+        score=0.72,
+        total_reports=2075,
+    )
+    monkeypatch.setattr("steam_shortcuts.cli.get_protondb_report", lambda _: report)
+
+    assert main(["proton-report", "--steam-appid", "730", "--json"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["app_id"] == 730
+    assert payload["tier"] == "gold"
+    assert payload["proton_tool_recommendation"] is None
+    assert "does not identify a Proton version" in payload["recommendation_reason"]
+
+
+def test_cli_configure_steamgriddb_reports_only_the_credential_path(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    credential_path = tmp_path / "credentials.json"
+    monkeypatch.setattr(
+        "steam_shortcuts.cli.configure_steamgriddb_api_key",
+        lambda: credential_path,
+    )
+
+    assert main(["configure-steamgriddb", "--json"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {"credential_path": str(credential_path), "status": "saved"}
+
+
+def test_cli_enrich_game_data_reports_artwork_and_proton_without_applying_a_tool(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    result = GameEnrichmentResult(
+        shortcut_name="Toy Shire",
+        shortcut_id=12,
+        profile_id="123",
+        steam_app_id=2361460,
+        steam_game_name="Toy Shire",
+        proton_report=ProtonDbReport(
+            app_id=2361460,
+            tier="pending",
+            best_reported_tier="borked",
+            trending_tier="pending",
+            confidence="inadequate",
+            score=0.0,
+            total_reports=1,
+        ),
+        proton_status="unchanged_no_version_recommendation",
+        proton_warning="no version recommendation; settings unchanged",
+        artwork_status="planned",
+        artwork_paths=(("portrait", tmp_path / "grid" / "12p.jpg"),),
+        conflicting_paths=(),
+        artwork_warning=None,
+        artwork_result=None,
+    )
+    monkeypatch.setattr(api, "enrich_game_data", lambda **_: result, raising=False)
+
+    assert main(["enrich-game-data", "Toy Shire", "--dry-run", "--json"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["steam_game"]["app_id"] == 2361460
+    assert payload["shortcut_id"] == 12
+    assert payload["artwork"]["status"] == "planned"
+    assert payload["proton"]["status"] == "unchanged_no_version_recommendation"
+    assert payload["proton"]["version_recommendation"] is None
+
+    assert main(["enrich-game-data", "Toy Shire"]) == 0
+    human_output = capsys.readouterr().out
+    assert "ProtonDB pending" in human_output
+    assert "score 0.00" in human_output
+    assert "confidence inadequate" in human_output
+    assert "1 report" in human_output
+    assert "AppID 2361460" in human_output
+
+
+def test_cli_enrich_game_data_returns_nonzero_when_all_art_downloads_fail(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    failed_paths = (
+        tmp_path / "grid" / "12p.jpg",
+        tmp_path / "grid" / "12_hero.jpg",
+        tmp_path / "grid" / "12_logo.png",
+    )
+    result = GameEnrichmentResult(
+        shortcut_name="Toy Shire",
+        shortcut_id=12,
+        profile_id="123",
+        steam_app_id=2361460,
+        steam_game_name="Toy Shire",
+        proton_report=None,
+        proton_status="unavailable",
+        proton_warning="ProtonDB unavailable",
+        artwork_status="preserved_existing_download_failed",
+        artwork_paths=(),
+        conflicting_paths=failed_paths,
+        artwork_warning="Steam artwork downloads failed.",
+        artwork_result=None,
+        artwork_failed_paths=failed_paths,
+    )
+    monkeypatch.setattr(api, "enrich_game_data", lambda **_: result, raising=False)
+
+    assert main(["enrich-game-data", "Toy Shire", "--json"]) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["artwork"]["status"] == "preserved_existing_download_failed"
+    assert len(payload["artwork"]["failed_paths"]) == 3

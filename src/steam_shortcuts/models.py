@@ -8,6 +8,12 @@ from typing import Literal
 
 ShortcutStatus = Literal["added", "already_exists"]
 ArchiveSelection = Literal["explicit", "single_candidate"]
+MetadataTitleSource = Literal[
+    "product_name",
+    "file_description",
+    "internal_name",
+    "executable_stem",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +92,116 @@ class ArchiveInspection:
     @property
     def executable(self) -> Path:
         return self.extract_to.joinpath(*self.install_relative.parts)
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutableTitleCandidate:
+    """A possible original game title inferred from local executable metadata."""
+
+    value: str
+    source: MetadataTitleSource
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutableMetadata:
+    """Windows PE version-resource metadata from one local executable."""
+
+    executable: Path
+    product_name: str | None
+    file_description: str | None
+    original_filename: str | None
+    company_name: str | None
+    internal_name: str | None
+    product_version: str | None
+    title_candidates: tuple[ExecutableTitleCandidate, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SteamGridDbGame:
+    """One candidate game returned by the SteamGridDB search API."""
+
+    id: int
+    name: str
+    types: tuple[str, ...]
+    verified: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SteamGridDbArtwork:
+    """One selected portrait, hero, and logo set for a SteamGridDB game."""
+
+    game_id: int
+    portrait_url: str
+    hero_url: str
+    logo_url: str
+
+
+@dataclass(frozen=True, slots=True)
+class ArtworkInstallResult:
+    """Verified local artwork files installed for one non-Steam shortcut."""
+
+    shortcut_id: int
+    artwork_id: int
+    grid_dir: Path
+    portrait_path: Path | None
+    hero_path: Path | None
+    logo_path: Path | None
+    backup_paths: tuple[Path, ...]
+    conflicting_paths: tuple[Path, ...] = ()
+    failed_paths: tuple[Path, ...] = ()
+    warning: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GameEnrichmentResult:
+    """Steam artwork and ProtonDB evidence resolved for an existing shortcut."""
+
+    shortcut_name: str
+    shortcut_id: int
+    profile_id: str
+    steam_app_id: int
+    steam_game_name: str
+    proton_report: ProtonDbReport | None
+    proton_status: str
+    proton_warning: str
+    artwork_status: str
+    artwork_paths: tuple[tuple[str, Path], ...]
+    conflicting_paths: tuple[Path, ...]
+    artwork_warning: str | None
+    artwork_result: ArtworkInstallResult | None
+    artwork_failed_paths: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SteamStoreGame:
+    """One explicit Steam Store application candidate returned by title search."""
+
+    app_id: int
+    name: str
+    kind: str
+
+
+@dataclass(frozen=True, slots=True)
+class SteamLibraryArtwork:
+    """Official Steam grid-art URLs for one Store AppID."""
+
+    app_id: int
+    portrait_url: str | None
+    hero_url: str | None
+    logo_url: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ProtonDbReport:
+    """Read-only compatibility evidence from ProtonDB's public summary endpoint."""
+
+    app_id: int
+    tier: str
+    best_reported_tier: str
+    trending_tier: str
+    confidence: str
+    score: float
+    total_reports: int
 
 
 def _reject_nul(field_name: str, value: str) -> None:
